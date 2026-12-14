@@ -16,6 +16,44 @@ from typing import Any, Dict, List
 import collections
 from .node_structs import *
 
+
+def _layout_columns(nodes: List[DepthaiNode]) -> List[List[DepthaiNode]]:
+    """Order a pipeline from left to right, allowing feedback connections."""
+    outputs = {
+        node: [dst for group in node.connected_output_nodes().values() for dst in group]
+        for node in nodes
+    }
+    # Iterative depth-first traversal from sources, then any source-free components.
+    destinations = {dst for children in outputs.values() for dst in children}
+    sources = [node for node in nodes if node not in destinations]
+    visited = set()
+    postorder = []
+    for root in sources + nodes:
+        if root in visited:
+            continue
+        stack = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                postorder.append(node)
+            elif node not in visited:
+                visited.add(node)
+                stack.append((node, True))
+                stack.extend((child, False) for child in outputs[node])
+
+    # In reverse postorder, edges to already placed nodes are feedback.
+    # They stay connected but do not contribute to the longest path.
+    ranks = dict.fromkeys(nodes, 0)
+    columns = collections.defaultdict(list)
+    for node in reversed(postorder):
+        rank = ranks.pop(node)
+        columns[rank].append(node)
+        for child in outputs[node]:
+            if child in ranks:
+                ranks[child] = max(ranks[child], rank + 1)
+    return [columns[i] for i in range(len(columns))]
+
+
 class PipelineGraph:
 
     node_color = {
@@ -69,6 +107,7 @@ class PipelineGraph:
         # show the node graph widget.
         self.graph_widget = self.graph.widget
         self.graph_widget.resize(1100, 800)
+        self._columns = []
         self.lazy_updated = False
         self.nodes = {}
     def cmd_tool(self, args):
@@ -161,7 +200,7 @@ class PipelineGraph:
                                 break
                         schema = json.loads(schema_str)
 
-            if args.verbose:
+            if args.action == "run" and args.verbose:
                 print('Schema:', schema)
 
             self.create_graph(schema)
@@ -190,8 +229,10 @@ class PipelineGraph:
         dai_connections = schema['connections']
         dai_bridges = schema['bridges']
 
+        # A pipeline may already contain a cycle when another link is added.
+        # NodeGraphQt's default connection check can loop in that case.
+        self.graph.set_acyclic(False)
         self.ports: List[NodePort] = []
-        start_nodes = []
         for n in schema['nodes']:
             node_id = n[0]
             dict_n = n[1]
@@ -211,8 +252,6 @@ class PipelineGraph:
                                              text_color=(0,0,0),
                                              push_undo=False)
             self.nodes[node_id] = qt_node
-            if node_name in ['ColorCamera', 'MonoCamera', 'XLinkIn', 'Camera', 'IMU']:
-                start_nodes.append(qt_node)
 
             # Alphabetic order
             ioInfo = list(sorted(dict_n['ioInfo'], key = lambda el: el['name']))
@@ -310,7 +349,9 @@ class PipelineGraph:
                 p.lock()  # Port.lock(): prevent connect/disconnect
 
         self.graph_widget.show()
-        self.graph.auto_layout_nodes(start_nodes=start_nodes)
+        # Cache the topology before live statistics change the port labels.
+        self._columns = _layout_columns(self.graph.all_nodes())
+        self._position_nodes()
         self.graph.fit_to_selection()
         self.graph.set_zoom(-0.9)
         self.graph.clear_selection()
@@ -331,6 +372,15 @@ class PipelineGraph:
             device.setLogLevel(dai.LogLevel.TRACE)
             device.addLogCallback(self.new_trace_log)
 
+    def _position_nodes(self):
+        x = 0
+        for column in self._columns:
+            y = 0
+            for node in column:
+                node.set_property('pos', [x, y], push_undo=False)
+                y += node.view.height + 60
+            x += max(node.view.width for node in column) + 100
+
     def update(self): # Called by main loop (on main Thread)
         for _, node in self.nodes.items():
             node.update_state()
@@ -338,7 +388,7 @@ class PipelineGraph:
         self.app.processEvents()
         if not self.lazy_updated:
             self.lazy_updated = True
-            self.graph.auto_layout_nodes()
+            self._position_nodes()
 
 def main():
     parser = ArgumentParser()
