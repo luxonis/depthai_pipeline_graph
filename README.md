@@ -121,7 +121,7 @@ The label inside the node is formatted as \[(G:XXXms,P:XXXms,S:XXXms,T:XXXms)\] 
 The node name is formatted as *name*(*id*)\[*state*\] where:
 
 * *name* is the node type (ex: ColorCamera, NeuralNetwork, XLinkOut, etc.)
-* *id* is the unique node identifier
+* *id* is the unique node identifier, or the variable name with `-var`
 * *state* is the current state of the node:
   * I: inactive
   * G: getting inputs
@@ -167,7 +167,7 @@ optional arguments:
 ```
 
 ### 3) pipeline_graph load
-Use this command to open and edit a previously saved pipeline graph.
+Use this command to open and edit a previously saved pipeline graph. To save a graph, right-click it and select "Save graph..." (Ctrl+S). A saved graph keeps nodes, names, colors, positions and links, but not port shapes or port statistics. Node timings stay as they were when you saved.
 
 ```
 > pipeline_graph load -h

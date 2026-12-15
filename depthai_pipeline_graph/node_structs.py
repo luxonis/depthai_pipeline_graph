@@ -271,12 +271,12 @@ class DepthaiNode(BaseNode):
 
     def __init__(self):
         super(DepthaiNode, self).__init__()
-        self.original_name = None
         self.state: NodeState | None = None
         self.updated = False
         self.update_node_state = False
         self.out_ports: List[NodePort] = []
         self.in_ports: List[NodePort] = []
+        self.set_port_deletion_allowed(True)  # Sessions restore ports, and so links, only with this
 
         # add custom widget to node with "node.view" as the parent.
         node_widget = NodeWidgetWrapper(self.view)
@@ -287,25 +287,19 @@ class DepthaiNode(BaseNode):
         self.update_node_state = True
 
     def update_state(self):
-        if self.original_name is None:
-            self.original_name = self.NODE_NAME
-
         if not self.get_widget('info_widget').isVisible():
             return
 
         if self.state and self.update_node_state:
             self.update_node_state = False
 
-            new_name = self.original_name
+            new_name = self.name()
             if self.state.state == NodeState.State.GETTING_INPUTS:
                 new_name += "[G]"
             elif self.state.state == NodeState.State.PROCESSING:
                 new_name += "[P]"
             elif self.state.state == NodeState.State.SENDING_OUTPUTS:
                 new_name += "[S]"
-
-            if(self.name() != new_name):
-                self.set_name(new_name)
 
             # Convert to ms
             t_to_get = self.state.inputsGetTiming.durationStats
@@ -328,9 +322,8 @@ class DepthaiNode(BaseNode):
                 matching_port = matching_ports[0]
                 port = self.get_input(matching_port.index)
                 if port:
+                    # Change only the text: NodeGraphQt finds ports by name.
                     port_label = f"[{input_state.timing.fps: 3.1f} | {input_state.numQueued}/{matching_port.queue_size}] {matching_port.nice_name()}"
-                    port.model.name = port_label
-                    port.view.name = port_label
                     self.view.get_input_text_item(port.view).setPlainText(port_label)
 
                     if input_state.state == NodeState.InputQueueState.State.IDLE:
@@ -356,8 +349,6 @@ class DepthaiNode(BaseNode):
                 port = self.get_output(matching_port.index)
                 if port:
                     port_label = f"[{output_state.timing.fps: 3.1f}] {matching_port.nice_name()}"
-                    port.model.name = port_label
-                    port.view.name = port_label
                     self.view.get_output_text_item(port.view).setPlainText(port_label)
 
                     if output_state.state == NodeState.OutputQueueState.State.IDLE:
@@ -377,6 +368,8 @@ class DepthaiNode(BaseNode):
                 self.updated = True
                 self.update()
                 self.view.draw_node()
+                self.view.text_item.set_locked(True)  # Editing the title would add the state to the name
+            self.view.text_item.setPlainText(new_name)  # Only the text: the state is not part of the name
 
 
 class NodePort:
