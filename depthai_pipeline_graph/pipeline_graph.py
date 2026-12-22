@@ -7,6 +7,7 @@ except ImportError:  # depthai is optional unless live device tracing is used
 import subprocess
 import os, signal
 import re
+from pathlib import Path
 from Qt import QtWidgets, QtCore
 from NodeGraphQt import NodeGraph, PropertiesBinWidget
 import json
@@ -96,7 +97,7 @@ class PipelineGraph:
 
         QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling)
 
-        self.app = QtWidgets.QApplication(["DepthAI Pipeline Graph"])
+        self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["DepthAI Pipeline Graph"])
 
         # create node graph controller.
         self.graph = NodeGraph()
@@ -104,21 +105,73 @@ class PipelineGraph:
 
         self.graph.register_node(DepthaiNode)
 
+        self.properties_bin = PropertiesBinWidget(node_graph=self.graph)
+        self.properties_bin.setWindowFlags(QtCore.Qt.Tool)
+        self.graph.node_double_clicked.connect(lambda node: self.properties_bin.show())
+
+        menu = self.graph.context_menu()
+        menu.add_command('Save graph...', self._save_dialog, 'Ctrl+S')
+        menu.add_command('Load graph...', self._load_dialog, 'Ctrl+O')
+
         # show the node graph widget.
         self.graph_widget = self.graph.widget
         self.graph_widget.resize(1100, 800)
-        self._columns = []
         self.lazy_updated = False
         self.nodes = {}
+        self.node_names = {}  # Node id -> variable name, filled by "run -var"
+
+    def _save_dialog(self, graph):
+        path = graph.save_dialog()
+        if path:
+            try:
+                graph.save_session(path)
+            except OSError as e:  # An exception in a Qt slot aborts the program
+                graph.message_dialog(str(e), "Could not save the graph")
+
+    def _load_dialog(self, graph):
+        path = graph.load_dialog()
+        if path:
+            try:
+                self.load_session(path)
+            except (OSError, ValueError) as e:
+                graph.message_dialog(str(e), "Could not load the graph")
+
+    def load_session(self, path):
+        text = Path(path).read_text()
+        # Loading clears the open graph, so try the file on a spare graph first.
+        trial = NodeGraph()
+        trial.register_node(DepthaiNode)
+        try:
+            session = json.loads(text)
+            trial.deserialize_session(session)
+            valid = 0 < len(session['nodes']) == len(trial.all_nodes())  # Nodes of unknown types are skipped
+        except Exception:  # NodeGraphQt does not validate: a bad file can raise anything
+            valid = False
+        if not valid:
+            raise ValueError(f"{path} is not a saved graph. Open schema and log files with 'pipeline_graph from_file'.")
+        # A saved graph is static: stop updating the nodes it replaces, and keep the saved positions.
+        self.nodes = {}
+        self.lazy_updated = True
+        for node in self.graph.all_nodes():
+            for port in node.input_ports() + node.output_ports():
+                port.unlock()  # NodeGraphQt cannot clear locked ports
+        self.graph.deserialize_session(session)
+        self._reset_view()
+
+    def _reset_view(self):
+        self.graph.fit_to_selection()
+        self.graph.set_zoom(-0.9)
+        self.graph.clear_selection()
+        self.graph.clear_undo_stack()
+
     def cmd_tool(self, args):
         if args.action == "load":
             self.graph_widget.show()
-            self.graph.load_session(args.json_file)
-            self.graph.fit_to_selection()
-            self.graph.set_zoom(-0.9)
-            self.graph.clear_selection()
-            self.graph.clear_undo_stack()
-            self.app.exec_()
+            try:
+                self.load_session(args.json_file)
+            except (OSError, ValueError) as e:
+                exit(str(e))
+            exit(self.app.exec_())
 
         else:
             if args.action == "run":
@@ -128,14 +181,11 @@ class PipelineGraph:
 
                 command = args.command.split()
                 if args.use_variable_names:
-                    # If command starts with "python", we remove it
-                    if "python" in command[0]:
-                        command.pop(0)
+                    has_python = re.fullmatch(r"python[\d.]*(\.exe)?", Path(command[0]).name)
+                    python = command.pop(0) if has_python else "python"
+                    runner = str(Path(__file__).with_name("_run_named.py"))
+                    command = [python, runner, args.pipeline_name] + command
 
-                    command = "python -m trace -t ".split() + command
-
-                pipeline_create_re = f'.*:\\s*(.*)\\s*=\\s*{args.pipeline_name}\\.create.*'
-                node_name = []
                 self.process = subprocess.Popen(command, shell=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
                 schema_str = None
@@ -158,9 +208,9 @@ class PipelineGraph:
                         #     print("Terminating program...")
                         #     process.terminate()
                     elif args.use_variable_names:
-                        match = re.match(pipeline_create_re, line)
+                        match = re.match(r'Node name: (\d+) ([\w.]+)', line)
                         if match:
-                            node_name.append(match.group(1))
+                            self.node_names[int(match.group(1))] = match.group(2)
                 print("Program exited.")
                 if schema_str is None:
                     if not args.verbose:
@@ -215,8 +265,9 @@ class PipelineGraph:
             new_state_str = match.group(1)
             new_state = PipelineState.fromJSON(json.loads(new_state_str))
             for node_id, node_state in new_state.nodeStates.items():
-                if node_id in self.nodes:
-                    self.nodes[node_id].new_state(node_state)
+                node = self.nodes.get(node_id)  # Loading a graph can replace self.nodes meanwhile
+                if node:
+                    node.new_state(node_state)
 
     def traceEventReader(self):
         # local_event_buffer = []
@@ -242,7 +293,7 @@ class PipelineGraph:
 
             dict_n['ioInfo'] = [el[1] for el in dict_n['ioInfo']]
 
-            node_name =f"{dict_n['name']}({node_id})"
+            node_name = f"{dict_n['name']}({self.node_names.get(node_id, node_id)})"
 
             # Create the node
             qt_node = self.graph.create_node('dai.DepthaiNode',
@@ -268,7 +319,7 @@ class PipelineGraph:
                 p.queue_size = dict_io['queueSize']
                 self.ports.append(p)
 
-            if 'XLinkIn' in node_name:
+            if 'XLinkIn' in dict_n['name']:
                 p = NodePort()
                 p.name = 'xlinkIn'
                 p.type = NodePort.TYPE_INPUT
@@ -279,7 +330,7 @@ class PipelineGraph:
                 p.blocking = True
                 p.queue_size = 0
                 self.ports.append(p)
-            elif 'XLinkOut' in node_name:
+            elif 'XLinkOut' in dict_n['name']:
                 p = NodePort()
                 p.name = 'xlinkOut'
                 p.type = NodePort.TYPE_OUTPUT
@@ -349,13 +400,8 @@ class PipelineGraph:
                 p.lock()  # Port.lock(): prevent connect/disconnect
 
         self.graph_widget.show()
-        # Cache the topology before live statistics change the port labels.
-        self._columns = _layout_columns(self.graph.all_nodes())
         self._position_nodes()
-        self.graph.fit_to_selection()
-        self.graph.set_zoom(-0.9)
-        self.graph.clear_selection()
-        self.graph.clear_undo_stack()
+        self._reset_view()
         self.graph.set_grid_mode(False)
 
         self.app.processEvents()
@@ -374,7 +420,7 @@ class PipelineGraph:
 
     def _position_nodes(self):
         x = 0
-        for column in self._columns:
+        for column in _layout_columns(self.graph.all_nodes()):
             y = 0
             for node in column:
                 node.set_property('pos', [x, y], push_undo=False)
